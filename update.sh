@@ -110,8 +110,56 @@ smoke() {
     check "$1" 'CreepJS 0% headless'       '/?fresh=1&wait=3000&text=https://abrahamjuliot.github.io/creepjs/' '(^|[^0-9])0% headless' || ok=1
     check "$1" 'CreepJS 0% stealth'        '/?wait=3000&text=https://abrahamjuliot.github.io/creepjs/'     '(^|[^0-9])0% stealth' || ok=1
     check "$1" 'bot.sannysoft.com passes'  '/?fresh=1&wait=1000&text=https://bot.sannysoft.com/'           'WebDriver'           'failed' || ok=1
+    session_check "$1" || ok=1
 
     return $ok
+}
+
+# A scripted session: open a page, snapshot it, click its link by ref and check where that led; then scroll and
+# hover on CreepJS and check it still sees no headless or stealth signs.
+#
+# $1 base The service's base URL
+#
+# Returns 0 if both pass
+session_check() {
+    local base="$1"
+    local id
+    local ref
+    local out
+    local ok=0
+
+    id=$(curl -s --max-time 120 -X POST "${base}/session" -d '{"url":"https://example.com/"}' \
+        | grep -o '"session": "s_[0-9a-f]*"' | grep -o 's_[0-9a-f]*' || true)
+
+    if [[ -z "${id}" ]]; then
+        log '  FAILED: Session (open)'
+
+        return 1
+    fi
+
+    ref=$(curl -s --max-time 60 -X POST "${base}/session/${id}" -d '{"action":"snapshot"}' \
+        | grep -o 'link [^[]*\[ref=[a-z0-9]*\]' | head -n 1 | grep -o 'ref=[a-z0-9]*' | cut -d= -f2 || true)
+    out=$(curl -s --max-time 60 -X POST "${base}/session/${id}" -d "{\"action\":\"click\",\"ref\":\"${ref}\"}" || true)
+
+    if ! grep -q '"url": "https://www.iana.org' <<<"${out}"; then
+        log '  FAILED: Session (snapshot, click by ref)'
+        ok=1
+    fi
+
+    curl -s --max-time 120 -X POST "${base}/session/${id}" \
+        -d '{"action":"goto","url":"https://abrahamjuliot.github.io/creepjs/","wait":3000}' >/dev/null || true
+    curl -s --max-time 60 -X POST "${base}/session/${id}" -d '{"action":"scroll","by":600}' >/dev/null || true
+    curl -s --max-time 60 -X POST "${base}/session/${id}" \
+        -d '{"action":"hover","selector":"body","timeout":5000}' >/dev/null || true
+    out=$(curl -s --max-time 60 -X POST "${base}/session/${id}" -d '{"action":"read","format":"text"}' || true)
+    curl -s --max-time 30 -X DELETE "${base}/session/${id}" >/dev/null || true
+
+    if ! grep -qE '(^|[^0-9])0% headless' <<<"${out}" || ! grep -qE '(^|[^0-9])0% stealth' <<<"${out}"; then
+        log '  FAILED: Session (CreepJS after input)'
+        ok=1
+    fi
+
+    return "${ok}"
 }
 
 # -------------------------------------------------------------------------------------------------

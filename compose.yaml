@@ -15,6 +15,10 @@ services:
       CACHE_TTL: 600            # seconds; 0 disables the snapshot cache
       RESTART_HOURS: 24         # restart Chrome periodically (it leaks memory)
       RESTART_PAGES: 1000
+      # Sessions (tabs kept open for clicking, typing and reading); each takes one of the MAX_PAGES slots
+      MAX_SESSIONS: 2
+      SESSION_IDLE: 300         # seconds without an action before a session closes
+      SESSION_MAX: 1800         # seconds a session may stay open in all
       # API_TOKEN: change-me    # require "Authorization: Bearer <token>" or ?token=<token>
       # PROXY: http://user:pass@host:8080                       # route everything through a proxy
       # PROXIES: '{"resi":"http://user:pass@host:8080"}'        # named proxies, chosen with ?proxy=resi

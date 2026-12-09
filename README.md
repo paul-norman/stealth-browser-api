@@ -1,6 +1,6 @@
 # Stealth Browser API
 
-Headed Google Chrome, "stealthed" by [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright), running on Xvfb in Docker behind a tiny HTTP API and an MCP server. Give it a URL and get the JS-rendered page back as Markdown, text, HTML or a screenshot, or a report of why it failed to load. It gets past most bot protection, rejects cookie banners and reads PDFs. It can also send POSTs and other methods, with a body and extra headers, from inside Chrome so that stealth is kept.
+Headed Google Chrome, "stealthed" by [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright), running on Xvfb in Docker behind a tiny HTTP API and an MCP server. Give it a URL and get the JS-rendered page back as Markdown, text, HTML or a screenshot, or a report of why it failed to load. It gets past most bot protection, rejects cookie banners and reads PDFs. It can also send POSTs and other methods, with a body and extra headers, from inside Chrome so that stealth is kept. For logins, forms and other multi-step work, it can keep a tab open as a [session](#sessions), to click, type, scroll and read over several calls, with human-like mouse and keyboard input.
 
 It is designed to be controlled either by an agent *(such as Claude)* or by a program, for reliable web scraping.
 
@@ -33,8 +33,10 @@ claude mcp add --scope user --transport http patchright http://localhost:3000/mc
 | `GET /?screenshot=<url>` | PNG of the viewport, the full page (`fullPage=1`) or one element (`select=`)                                |
 | `GET /?console=<url>`    | JSON report of the load (see [Diagnostics](#diagnostics)), returned even if the page fails                  |
 | `POST /`                 | Any of the above, with the request as JSON (see [Methods, bodies and headers](#methods-bodies-and-headers)) |
-| `POST /mcp`              | MCP (Streamable HTTP, stateless) with one tool, `fetch_page`                                                |
-| `GET /health`            | Status: open pages, queue, browsers, cache, YouTube minters                                                 |
+| `POST /session`          | Open a [session](#sessions): a tab kept open for clicking, typing and reading; `GET /session` lists them    |
+| `POST /session/<id>`     | A session action, e.g. `{"action":"click","ref":"e12"}`; `DELETE /session/<id>` closes it                   |
+| `POST /mcp`              | MCP (Streamable HTTP, stateless) with `fetch_page` and `browser_*` session tools (see [MCP](#mcp))          |
+| `GET /health`            | Status: open pages, queue, browsers, sessions, cache, YouTube minters                                       |
 | `/youtube/minters`       | YouTube PO token minters (see [YouTube PO tokens](#youtube-po-tokens))                                      |
 
 Markdown and text responses start with `Title:` and `URL:` lines. Some content types are handled differently:
@@ -152,9 +154,61 @@ A login challenge with no matching credentials fails fast with `401` (Chrome is 
 
 **Not available:** the page's own `console.log` output and uncaught JavaScript errors. Patchright disables the Console and Runtime APIs because bot detection can spot them. Listeners in the isolated world do not receive the page's error events either, so capturing these would mean hooking the page's own globals, which is detectable. Lists are capped at 100 entries (`dropped` counts the rest). The report is cached like the other formats, so `console` right after `markdown` costs nothing.
 
+## Sessions
+
+A session is a tab kept open across requests, for what a single fetch cannot do: logins, forms, search boxes, "load more" buttons, multi-step flows. It runs in the same browser and profile as fetches.
+
+```bash
+# Open a session, loading a page straight away (the body is optional)
+curl -s localhost:3000/session -d '{"url":"https://en.wikipedia.org/wiki/Main_Page"}'
+# {"session": "s_1a2b3c4d5e6f", "url": "…", "title": "…", "navigated": true, "status": 200, "blocked": false, …}
+
+# See the page: its accessibility tree, with a ref on each element
+curl -s localhost:3000/session/s_1a2b3c4d5e6f -d '{"action":"snapshot"}'
+#   - searchbox "Search Wikipedia" [ref=e23]
+
+# Act by ref, then read the result
+curl -s localhost:3000/session/s_1a2b3c4d5e6f -d '{"action":"type","ref":"e23","text":"web scraping","submit":true}'
+curl -s localhost:3000/session/s_1a2b3c4d5e6f -d '{"action":"read","format":"markdown"}'
+
+curl -s -X DELETE localhost:3000/session/s_1a2b3c4d5e6f
+```
+
+`POST /session` takes `url` and the loading options of a fetch (`waitFor`, `wait`, `waitUntil`, `consent`, `headers`, `timeout`), plus `proxy` and `auth`, which apply to the whole session. Each action is a JSON object with `action` and its arguments:
+
+| Action                        | Arguments                                                    |                                                                                                    |
+|-------------------------------|--------------------------------------------------------------|----------------------------------------------------------------------------------------------------|
+| `goto`                        | `url`, and the loading options above                         | Load a URL, as a fetch does: challenge wait, cookie banners rejected. `GET` only                   |
+| `snapshot`                    |                                                              | The accessibility tree (roles, names, states) in `content`, with `[ref=…]` on each element         |
+| `click`                       | `ref` or `selector`, `button` (`left`), `double`             | Move to the element and click it                                                                   |
+| `type`                        | `ref` or `selector`, `text`, `clear` (`true`), `submit`      | Click into a field, clear it, type key by key, and press Enter if `submit`                         |
+| `press`                       | `key`                                                        | A key or combination: `Enter`, `Escape`, `ArrowDown`, `Control+A`, …                               |
+| `hover`                       | `ref` or `selector`                                          | Move the mouse over an element (menus, tooltips)                                                   |
+| `select`                      | `ref` or `selector`, `values`                                | Choose options in a `<select>`, by value or label                                                  |
+| `scroll`                      | `ref` / `selector`, or `by` (px), or `bottom`                | Wheel to an element, by an amount, or to the bottom until the page stops growing; default: a screen |
+| `wait`                        | `selector`, `text` or `ms`                                   | Wait for an element or text to be visible, or for a time                                           |
+| `back` / `forward` / `reload` |                                                              | History navigation                                                                                 |
+| `read`                        | `format` (`markdown`, `text`, `source`), `select`, `article` | The page as it is now, converted as a fetch would be (PDFs and JSON that `goto` loaded too)        |
+| `screenshot`                  | `fullPage`, or `ref` / `selector` for one element            | `image/png`, with `X-Session` and `X-Url` headers                                                  |
+| `evaluate`                    | `script`                                                     | Run JavaScript in the isolated world (see below); the result is in `content` as JSON               |
+| `close`                       |                                                              | The same as `DELETE /session/<id>`                                                                 |
+
+Every action also takes `timeout` (ms, default `DEFAULT_TIMEOUT`), and `snapshot: true` to get the new snapshot back with the result. Results are JSON: `session`, `url`, `title`, what the action did (`navigated`, `blocked`, …), `notes` (a new tab opened, a download started) and any `content`.
+
+- **Refs** come from the latest snapshot: `e12`, or `f2e23` (the `f` part names a frame). After the page changes, take a new snapshot; a ref that is gone gives a `404` saying so. `selector` takes a CSS selector instead (the first match).
+- **Input is human-like.** The mouse follows a curved path at a varying speed, sometimes overshooting, and clicks a little off-centre after a short pause. Elements off screen are brought into view with the mouse wheel. Typing has irregular gaps between keys. If something covers the element, such as a cookie banner or a dialog, the action fails with `409` naming what covers it, rather than clicking it.
+- **`evaluate`** runs in Patchright's isolated world. It can read and change the DOM, but cannot see the page's own scripts (their variables and functions), and they cannot see it. The script is the body of an async function: `return` a JSON-serialisable value. The page's main world is never used.
+- **Tabs:** a link or script that opens a new tab moves the session to it (the result's `notes` say so); when that tab closes, it goes back to the previous one. Downloads are reported, then cancelled.
+- **Limits:** at most `MAX_SESSIONS` (2) are open at once, and each takes one of the `MAX_PAGES` slots, so keep it below `MAX_PAGES` to leave room for fetches. Opening another gives `429`, listing the open sessions. A session closes after `SESSION_IDLE` seconds (300) without an action, or `SESSION_MAX` (1800) in all; it then answers `410`. Actions on one session run one at a time.
+- **Cookies and logins** are shared with fetches and other sessions that use the same proxy and credential set: a login made in a session also applies to later fetches.
+- Chrome's periodic restart (`RESTART_HOURS` / `RESTART_PAGES`) waits until a browser has no sessions open.
+- Errors: `400` bad arguments, `404` no such session or element, `409` element covered, `410` session ended, `429` too many sessions, `504` timed out.
+
 ## MCP
 
 `fetch_page` takes `url`, `format` (`markdown` default, `text`, `source`, `screenshot`, `console`) and the options above (`headers` as an object; `proxy` and `auth` only appear when some are configured). It also takes `offset` and `maxChars` (default 40000) for paging through long results: a truncated result says which `offset` to use next. Screenshots come back as images. Warnings come first: a page still blocked by a challenge, or headers a redirect carried to another site.
+
+The `browser_*` tools drive [sessions](#sessions): `browser_open` returns a session ID that the others take. `browser_snapshot`, `browser_click`, `browser_type`, `browser_press`, `browser_hover`, `browser_select`, `browser_scroll`, `browser_wait`, `browser_navigate` (back, forward, reload), `browser_goto`, `browser_read`, `browser_screenshot`, `browser_evaluate` and `browser_close` match the actions above. Each result starts with a line of page details and any notes; `browser_snapshot`, `browser_read` and `browser_evaluate` page long results with `offset` and `maxChars`, as `fetch_page` does. The sessions live on the server, so they work with the stateless transport.
 
 ## YouTube PO tokens
 
@@ -190,6 +244,9 @@ For uTube and similar YouTube clients: BotGuard, YouTube's attestation, run in a
 | `PROXIES`         | `{}`                            | Named proxies as JSON, chosen per request with `?proxy=<name>`           |
 | `CREDENTIALS`     | `{}`                            | Named HTTP auth sets as JSON, chosen with `?auth=<name>` (see above)     |
 | `API_TOKEN`       | —                               | Require a token                                                          |
+| `MAX_SESSIONS`    | `2`                             | [Sessions](#sessions) open at once; each takes a `MAX_PAGES` slot        |
+| `SESSION_IDLE`    | `300`                           | Seconds without an action before a session closes (`0` = never)          |
+| `SESSION_MAX`     | `1800`                          | Seconds a session may stay open in all (`0` = no limit)                  |
 | `YOUTUBE_MAX_MINTERS` | `2`                         | YouTube minter tabs open at once; opening another closes the oldest      |
 | `SCREEN`          | `1920x1080x24`                  | Xvfb screen and Chrome window size                                       |
 | `LANG` / `TZ`     | `en_GB.UTF-8` / `Europe/London` | Browser language (Accept-Language) and timezone                          |
@@ -209,6 +266,9 @@ Node 26 runs the TypeScript directly (type stripping), so there is no build step
 | `src/convert.ts`     | Readability + Turndown (Markdown), selector extraction, PDF text (pdf.js via unpdf)                |
 | `src/cache.ts`       | In-memory LRU of page snapshots                                                                    |
 | `src/config.ts`      | Environment, logging, password redaction                                                           |
+| `src/session.ts`     | Sessions: tabs held open across requests, popups, limits, expiry                                   |
+| `src/actions.ts`     | Session actions, shared by HTTP and MCP: refs, navigation, reading, `evaluate`                     |
+| `src/human.ts`       | Human-like input: curved mouse paths, off-centre clicks, wheel scrolling, typing rhythm            |
 | `src/mcp.ts`         | MCP server                                                                                         |
 | `src/youtube.ts`     | YouTube PO token minters (see [YouTube PO tokens](#youtube-po-tokens))                             |
 | `update.sh`          | Rebuild with the latest Chrome, test, switch, roll back (see [Updates](#updates))                  |
@@ -222,13 +282,14 @@ Node 26 runs the TypeScript directly (type stripping), so there is no build step
   - Cookie banners: DuckDuckGo's [autoconsent](https://github.com/duckduckgo/autoconsent) runs in Patchright's isolated world. Messages are relayed by polling, not through autoconsent's own CDP bridge, which uses `Runtime.enable`, the main leak Patchright removes. It rejects all optional cookies. If a "reject" link navigates away, the original page is reloaded (for `GET` requests only).
   - Markdown, `select` and PDF text are all produced in Node from a copy of the page.
   - Scrolling uses real mouse-wheel input.
+  - In sessions, clicks, typing and scrolling are human-like (see [Sessions](#sessions)); snapshots, `read`, hit tests and `evaluate` all run in the isolated world. There is no raw CDP or Playwright endpoint: an ordinary Playwright client would enable the CDP domains Patchright avoids.
 - No extensions and no changed browser prefs. Chrome's own background traffic (updates, Google services) is left alone, as in a normal installation.
-- Checked against bot.sannysoft.com (all pass), CreepJS (0% headless, 0% stealth), nowsecure.nl and Stack Overflow's Cloudflare challenge (both pass).
+- Checked against bot.sannysoft.com (all pass), CreepJS (0% headless, 0% stealth), nowsecure.nl and Stack Overflow's Cloudflare challenge (both pass). Sessions give the same CreepJS and sannysoft results after scripted clicks and scrolling, and Google's reCAPTCHA v3 demo scores 0.9 for both a fetch and a session.
 - IP reputation still counts: use `PROXY` / `PROXIES` (e.g. residential) for sites that block datacentre or known IPs.
 
 ## Security
 
-The browser can reach anything the host can, including your LAN, `localhost` services and cloud metadata endpoints, and with `method` it can POST to them or DELETE on them, not just read. `compose.yaml` therefore binds to `127.0.0.1` only. If you expose it more widely, set `API_TOKEN`.
+The browser can reach anything the host can, including your LAN, `localhost` services and cloud metadata endpoints, and with `method` it can POST to them or DELETE on them, not just read. Sessions give the same reach, and a session's `evaluate` can run any script with the browser's cookies for the site it is on. `compose.yaml` therefore binds to `127.0.0.1` only. If you expose it more widely, set `API_TOKEN`.
 
 ## Updates
 
@@ -268,7 +329,9 @@ It builds from this directory, so any changes to `src/` since the last build go 
 
 ## Future ideas
 
-- **Manual CAPTCHA solving via noVNC** (deferred): run x11vnc and noVNC against the Xvfb display (published on localhost only). When a request returns `X-Blocked: yes`, a person opens the viewer, solves the challenge in the live tab, and the clearance cookie persists in the profile. This needs the blocked page held open (e.g. an `?interactive=1` option that waits for the challenge to clear instead of giving up after `CHALLENGE_WAIT`).
+- **Manual CAPTCHA solving via noVNC** (deferred): run x11vnc and noVNC against the Xvfb display (published on localhost only). When a request returns `X-Blocked: yes`, a person opens the viewer, solves the challenge in the live tab, and the clearance cookie persists in the profile. This needs the blocked page held open: a [session](#sessions) now does that, so a blocked session could wait for a person to solve the challenge in its tab.
+
+- **Input at the X level for sessions:** send mouse and keyboard input through the Xvfb display (xdotool / XTest) instead of CDP, so Chrome receives genuine OS input. This needs page coordinates mapped to the screen (window position and browser toolbar height). Worth doing if behavioural checks ever score sessions worse than people.
 
 ## License
 

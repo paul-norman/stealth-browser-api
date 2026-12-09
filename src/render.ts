@@ -108,7 +108,7 @@ const CHALLENGE_TITLES = [
  *
  * @return {Promise<boolean>}
  */
-async function isChallenge(page: Page): Promise<boolean> {
+export async function isChallenge(page: Page): Promise<boolean> {
     try {
         const title = await page.title();
 
@@ -130,7 +130,7 @@ async function isChallenge(page: Page): Promise<boolean> {
  *
  * @return {Promise<boolean>} True if the challenge cleared (or there was none), false if still blocked
  */
-async function waitOutChallenge(page: Page): Promise<boolean> {
+export async function waitOutChallenge(page: Page): Promise<boolean> {
     const deadline = Date.now() + config.challengeWait;
 
     while (await isChallenge(page)) {
@@ -160,7 +160,7 @@ async function waitOutChallenge(page: Page): Promise<boolean> {
  *
  * @throws {Error} If the content still cannot be read
  */
-async function safeContent(page: Page): Promise<string> {
+export async function safeContent(page: Page): Promise<string> {
     try {
         return await page.content();
     } catch (error: unknown) {
@@ -182,7 +182,7 @@ async function safeContent(page: Page): Promise<string> {
  *
  * @return {Promise<void>}
  */
-async function scrollToBottom(page: Page): Promise<void> {
+export async function scrollToBottom(page: Page): Promise<void> {
     const deadline   = Date.now() + 30000;
     let   lastHeight = 0;
     let   stable     = 0;
@@ -273,7 +273,7 @@ async function fetchInPage(page: Page, url: string): Promise<Buffer> {
  *
  * @return {boolean}
  */
-const isPdf = (contentType: string, body?: Buffer): boolean =>
+export const isPdf = (contentType: string, body?: Buffer): boolean =>
     /application\/pdf/i.test(contentType) || (body !== undefined && body.subarray(0, 5).toString() === '%PDF-');
 
 /**
@@ -290,22 +290,32 @@ const isPdf = (contentType: string, body?: Buffer): boolean =>
  * @param {RenderOptions} options  The request options
  * @param {string[]}      warnings Filled in as the page loads, if headers reach another site
  *
- * @return {Promise<void>}
+ * @return {Promise<() => Promise<void>>} Removes the interception and its listener (for a tab that stays open)
  */
-async function interceptRequests(page: Page, options: RenderOptions, warnings: string[]): Promise<void> {
+async function interceptRequests(
+    page: Page,
+    options: RenderOptions,
+    warnings: string[],
+): Promise<() => Promise<void>> {
     const leakedTo = new Set<string>();
     const custom   = options.method !== 'GET' || options.data !== '' || Object.keys(options.headers).length > 0;
 
     if (!custom) {
-        return;
+        return async () => {};
     }
 
     const origin   = new URL(options.url).origin;
     const modified = new Set<Request>();   // Requests continued with custom headers
     let   pending  = options.method !== 'GET';
 
-    // Spot redirects that carried custom headers off-site
-    page.on('request', (request) => {
+    /**
+     * Spot redirects that carried custom headers off-site.
+     *
+     * @param {Request} request A request the page made
+     *
+     * @return {void}
+     */
+    const onRequest = (request: Request): void => {
         const target = new URL(request.url()).origin;
 
         for (let from = request.redirectedFrom(); from; from = from.redirectedFrom()) {
@@ -317,9 +327,20 @@ async function interceptRequests(page: Page, options: RenderOptions, warnings: s
                 );
             }
         }
-    });
+    };
 
-    await page.route((url) => url.origin === origin, async (route, request) => {
+    /**
+     * Whether a URL is on the target origin.
+     *
+     * @param {URL} url The request URL
+     *
+     * @return {boolean}
+     */
+    const matcher = (url: URL): boolean => url.origin === origin;
+
+    page.on('request', onRequest);
+
+    await page.route(matcher, async (route, request) => {
         const first = pending && request.isNavigationRequest() && request.frame() === page.mainFrame();
         const extra = { ...options.headers };
 
@@ -362,6 +383,11 @@ async function interceptRequests(page: Page, options: RenderOptions, warnings: s
 
         await route.continue(overrides).catch(() => {});
     });
+
+    return async () => {
+        page.off('request', onRequest);
+        await page.unroute(matcher).catch(() => {});
+    };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -436,8 +462,14 @@ function authMessage(options: RenderOptions): string {
         + 'or https://user:pass@host/ in the URL';
 }
 
+/** The latest main-frame document response, tracked while a page loads. */
+interface Tracked {
+    response: Response | null;
+}
+
 /**
- * The work behind render(), in an open tab.
+ * The work behind render(), in an open tab; also a session's `goto`. Its listeners and request interception are
+ * removed when it finishes, so it can be called again on the same tab.
  *
  * @param {Page}              page         The tab
  * @param {RenderOptions}     options      What to load, and how
@@ -447,17 +479,66 @@ function authMessage(options: RenderOptions): string {
  *
  * @throws {HttpError} As described for render()
  */
-async function load(page: Page, options: RenderOptions, screenshot?: ScreenshotOptions): Promise<Snapshot | Buffer> {
-    const started = Date.now();
-
+export async function load(
+    page: Page,
+    options: RenderOptions,
+    screenshot?: ScreenshotOptions,
+): Promise<Snapshot | Buffer> {
     // Track the latest main-frame document: after a challenge clears, that is the real page
-    let response: Response | null = null;
+    const tracked: Tracked = { response: null };
 
-    page.on('response', (r) => {
-        if (r.request().isNavigationRequest() && r.frame() === page.mainFrame()) {
-            response = r;
+    /**
+     * Record a main-frame document response.
+     *
+     * @param {Response} response A response the page received
+     *
+     * @return {void}
+     */
+    const onResponse = (response: Response): void => {
+        if (response.request().isNavigationRequest() && response.frame() === page.mainFrame()) {
+            tracked.response = response;
         }
+    };
+
+    const warnings: string[] = [];
+
+    page.on('response', onResponse);
+
+    const stopIntercepting = await interceptRequests(page, options, warnings).catch(async (error: unknown) => {
+        page.off('response', onResponse);
+
+        throw error;
     });
+
+    try {
+        return await navigate(page, options, tracked, warnings, screenshot);
+    } finally {
+        page.off('response', onResponse);
+        await stopIntercepting();
+    }
+}
+
+/**
+ * Navigate and capture, for load().
+ *
+ * @param {Page}              page         The tab
+ * @param {RenderOptions}     options      What to load, and how
+ * @param {Tracked}           tracked      The latest main-frame document response, kept up to date by load()
+ * @param {string[]}          warnings     Warnings already raised (by the request interception)
+ * @param {ScreenshotOptions} [screenshot] If given, take a PNG instead of a snapshot
+ *
+ * @return {Promise<Snapshot | Buffer>}
+ *
+ * @throws {HttpError} As described for render()
+ */
+async function navigate(
+    page: Page,
+    options: RenderOptions,
+    tracked: Tracked,
+    warnings: string[],
+    screenshot?: ScreenshotOptions,
+): Promise<Snapshot | Buffer> {
+    const started = Date.now();
 
     // A URL that downloads (e.g. a PDF served as an attachment) never renders: capture the file
     const downloadPromise = page.waitForEvent('download', { timeout: options.timeout }).catch(() => null);
@@ -475,10 +556,8 @@ async function load(page: Page, options: RenderOptions, screenshot?: ScreenshotO
         body:        Buffer.alloc(0),
         renderMs:    0,
         diagnostics: null,
-        warnings:    [],
+        warnings,
     };
-
-    await interceptRequests(page, options, snapshot.warnings);
 
     try {
         await page.goto(options.url, { waitUntil: options.waitUntil, timeout: options.timeout });
@@ -519,7 +598,7 @@ async function load(page: Page, options: RenderOptions, screenshot?: ScreenshotO
 
     snapshot.blocked = !(await waitOutChallenge(page));
 
-    const finalResponse = response as Response | null;
+    const finalResponse = tracked.response;
 
     snapshot.finalUrl    = page.url();
     snapshot.status      = finalResponse?.status() ?? 0;
@@ -602,7 +681,7 @@ async function load(page: Page, options: RenderOptions, screenshot?: ScreenshotO
     }
 
     snapshot.finalUrl = page.url();
-    snapshot.status   = (response as Response | null)?.status() ?? snapshot.status;
+    snapshot.status   = tracked.response?.status() ?? snapshot.status;
     snapshot.title    = await page.title().catch(() => '');
 
     const what    = screenshot ? 'screenshot' : 'render';

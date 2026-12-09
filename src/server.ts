@@ -7,7 +7,9 @@
  *   GET /?screenshot=<url> PNG
  *   GET /?console=<url>    JSON load report: errors, status codes, failed requests, browser log
  *   POST /                 The same, as JSON: {"format":"markdown","url":"…","method":"POST","data":…}
- *   POST /mcp              MCP (Streamable HTTP) with a fetch_page tool
+ *   POST /session          Open a browser session (see session.ts); GET /session lists them
+ *   POST /session/<id>     A session action: {"action":"click","ref":"e12"}; DELETE /session/<id> closes it
+ *   POST /mcp              MCP (Streamable HTTP) with fetch_page and browser_* tools
  *   /youtube/minters       YouTube PO token minters (see youtube.ts)
  *   GET /health            Status
  *
@@ -18,6 +20,8 @@
  */
 import { createServer }                              from 'node:http';
 import type { IncomingMessage, ServerResponse }      from 'node:http';
+import { openBrowserSession, runAction }             from './actions.ts';
+import type { ActionResult }                         from './actions.ts';
 import { closeAll, stats, warmUp }                   from './browser.ts';
 import { cacheStats }                                from './cache.ts';
 import { config, log, redact }                       from './config.ts';
@@ -25,12 +29,17 @@ import { buildRequest, fetchPage, FORMATS }          from './fetch.ts';
 import type { FetchRequest }                         from './fetch.ts';
 import { handleMcp }                                 from './mcp.ts';
 import { HttpError }                                 from './render.ts';
+import { closeAllSessions, listSessions }            from './session.ts';
 import { closeYouTube, handleYouTube, youtubeStats } from './youtube.ts';
 
 /** Largest JSON body accepted by POST / (the request body it carries is limited to 1 MB). */
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
 
 const JSON_EXAMPLE = 'POST / expects a JSON object, e.g. {"format":"markdown","url":"https://example.com"}';
+
+const SESSION_EXAMPLE = 'POST /session takes an optional JSON object, e.g. {"url":"https://example.com"}';
+
+const ACTION_EXAMPLE = 'POST /session/<id> expects a JSON object, e.g. {"action":"click","ref":"e12"}';
 
 /**
  * Parse the query string into a request. Options come first; everything after the action parameter (`markdown=`,
@@ -62,16 +71,21 @@ function parseQuery(request: IncomingMessage): FetchRequest {
 }
 
 /**
- * Parse a POST / body: a JSON object with `format`, `url` and the same options as the query string (`headers` as an
- * object, `data` as a string or a JSON value).
+ * Read a request body that must be a JSON object. An empty body counts as an empty object if `emptyOk`.
  *
- * @param {IncomingMessage} request The HTTP request
+ * @param {IncomingMessage} request         The HTTP request
+ * @param {string}          example         What a valid body looks like, for the error message
+ * @param {boolean}         [emptyOk=false] Whether an empty body is allowed
  *
- * @return {Promise<FetchRequest>}
+ * @return {Promise<Record<string, unknown>>}
  *
- * @throws {HttpError} 400 if it is not a JSON object, 413 if it is too large, or as for buildRequest
+ * @throws {HttpError} 400 if it is not a JSON object, 413 if it is too large
  */
-async function parseJson(request: IncomingMessage): Promise<FetchRequest> {
+async function readJson(
+    request: IncomingMessage,
+    example: string,
+    emptyOk = false,
+): Promise<Record<string, unknown>> {
     const chunks: Buffer[] = [];
     let   size             = 0;
 
@@ -85,19 +99,39 @@ async function parseJson(request: IncomingMessage): Promise<FetchRequest> {
         chunks.push(chunk as Buffer);
     }
 
+    const text = Buffer.concat(chunks).toString('utf8');
+
+    if (emptyOk && !text.trim()) {
+        return {};
+    }
+
     let input: unknown;
 
     try {
-        input = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        input = JSON.parse(text);
     } catch {
-        throw new HttpError(400, JSON_EXAMPLE);
+        throw new HttpError(400, example);
     }
 
     if (typeof input !== 'object' || input === null || Array.isArray(input)) {
-        throw new HttpError(400, JSON_EXAMPLE);
+        throw new HttpError(400, example);
     }
 
-    const fields = input as Record<string, unknown>;
+    return input as Record<string, unknown>;
+}
+
+/**
+ * Parse a POST / body: a JSON object with `format`, `url` and the same options as the query string (`headers` as an
+ * object, `data` as a string or a JSON value).
+ *
+ * @param {IncomingMessage} request The HTTP request
+ *
+ * @return {Promise<FetchRequest>}
+ *
+ * @throws {HttpError} 400 if it is not a JSON object, 413 if it is too large, or as for buildRequest
+ */
+async function parseJson(request: IncomingMessage): Promise<FetchRequest> {
+    const fields = await readJson(request, JSON_EXAMPLE);
 
     return buildRequest({ ...fields, format: String(fields.format ?? 'markdown'), url: String(fields.url ?? '') });
 }
@@ -148,6 +182,65 @@ function send(
 }
 
 /**
+ * Send an action's result: a PNG for a screenshot (with the session and URL in X- headers), otherwise JSON with the
+ * page details and any content.
+ *
+ * @param {ServerResponse} response The HTTP response
+ * @param {ActionResult}   result   The action's result
+ *
+ * @return {void}
+ */
+function sendResult(response: ServerResponse, result: ActionResult): void {
+    if (result.png) {
+        const headers = { 'X-Session': String(result.info.session), 'X-Url': String(result.info.url ?? '') };
+
+        return send(response, 200, 'image/png', result.png, headers);
+    }
+
+    const body = result.content === undefined ? result.info : { ...result.info, content: result.content };
+
+    send(response, 200, 'application/json; charset=utf-8', JSON.stringify(body, null, 2));
+}
+
+/**
+ * Handle /session (GET lists sessions, POST opens one) and /session/<id> (POST does an action, DELETE closes it).
+ *
+ * @param {IncomingMessage} request  The HTTP request
+ * @param {ServerResponse}  response The HTTP response
+ * @param {string}          path     The request path
+ *
+ * @return {Promise<void>}
+ *
+ * @throws {HttpError} As for the action, or 405 for an unsupported method
+ */
+async function handleSession(request: IncomingMessage, response: ServerResponse, path: string): Promise<void> {
+    const id     = decodeURIComponent(path.slice('/session/'.length));
+    const method = request.method ?? 'GET';
+
+    if (path === '/session' || !id) {
+        if (method === 'GET') {
+            return send(response, 200, 'application/json', JSON.stringify(listSessions(), null, 2));
+        }
+
+        if (method === 'POST') {
+            return sendResult(response, await openBrowserSession(await readJson(request, SESSION_EXAMPLE, true)));
+        }
+
+        throw new HttpError(405, 'Use GET /session to list sessions, or POST /session to open one');
+    }
+
+    if (method === 'DELETE') {
+        return sendResult(response, await runAction(id, { action: 'close' }));
+    }
+
+    if (method === 'POST') {
+        return sendResult(response, await runAction(id, await readJson(request, ACTION_EXAMPLE)));
+    }
+
+    throw new HttpError(405, `Use POST /session/${id} for an action, or DELETE /session/${id} to close it`);
+}
+
+/**
  * Route requests: /health (no token needed), /mcp, /youtube, and the fetch API on / (GET with a query string, or POST
  * with JSON).
  */
@@ -155,7 +248,13 @@ const server = createServer(async (request, response) => {
     const path = (request.url ?? '/').split('?')[0];
 
     if (path === '/health') {
-        const health = { ok: true, ...stats(), cache: cacheStats(), youtube: youtubeStats() };
+        const health = {
+            ok:       true,
+            ...stats(),
+            sessions: listSessions(),
+            cache:    cacheStats(),
+            youtube:  youtubeStats(),
+        };
 
         return send(response, 200, 'application/json', JSON.stringify(health));
     }
@@ -167,6 +266,10 @@ const server = createServer(async (request, response) => {
     try {
         if (path === '/mcp') {
             return await handleMcp(request, response);
+        }
+
+        if (path === '/session' || path.startsWith('/session/')) {
+            return await handleSession(request, response, path);
         }
 
         if (path === '/youtube' || path.startsWith('/youtube/')) {
@@ -203,6 +306,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, async () => {
         log(`${signal} received, shutting down`);
         server.close();
+        await closeAllSessions();
         await Promise.all([closeAll(), closeYouTube()]);
         process.exit(0);
     });

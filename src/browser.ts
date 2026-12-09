@@ -72,6 +72,8 @@ interface State {
     pages:      number;
     /** Pages open right now. */
     active:     number;
+    /** Sessions open right now (each also counts in `active`). */
+    sessions:   number;
     lastUsed:   number;
     /** Waiting for active to reach 0. */
     drained:    (() => void)[];
@@ -357,6 +359,7 @@ function getState(profile: Profile): State {
             launchedAt: 0,
             pages:      0,
             active:     0,
+            sessions:   0,
             lastUsed:   0,
             drained:    [],
             restarting: null,
@@ -380,6 +383,93 @@ export function proxyNames(): string[] {
 // Public API
 // ---------------------------------------------------------------------------------------------
 
+/** A tab opened by openPage, and how to give it back. */
+export interface OpenedPage {
+    page:    Page;
+    context: BrowserContext;
+    /** Close the tab and free its slot. Safe to call more than once. */
+    release: () => Promise<void>;
+}
+
+/**
+ * Open a fresh tab in the given profile's browser, holding one of the MAX_PAGES slots until it is released. Restarts or
+ * launches the browser first if needed. A restart is not started while the profile has sessions open: closing the
+ * browser would end them, so it waits until they have all closed.
+ *
+ * @param {Profile} profile         The proxy and credential set to use
+ * @param {boolean} [session=false] Whether the tab is a session's, held open across requests
+ *
+ * @return {Promise<OpenedPage>}
+ */
+export async function openPage(profile: Profile, session = false): Promise<OpenedPage> {
+    const state = getState(profile);
+
+    await acquireSlot();
+
+    let context: BrowserContext;
+    let page: Page;
+
+    try {
+        if (state.restarting) {
+            await state.restarting;
+        }
+
+        if (state.context && state.sessions === 0 && restartDue(state)) {
+            const reason = state.pages >= config.restartPages
+                ? `${state.pages} pages`
+                : `${config.restartHours}h uptime`;
+
+            await restart(state, reason);
+        }
+
+        context = await (state.context ?? launch(state));
+        page    = await context.newPage();
+    } catch (error: unknown) {
+        releaseSlot();
+
+        throw error;
+    }
+
+    state.active++;
+    state.pages++;
+    state.lastUsed = Date.now();
+
+    if (session) {
+        state.sessions++;
+    }
+
+    let released = false;
+
+    /**
+     * Close the tab, update the profile's counts and free the slot (once).
+     *
+     * @return {Promise<void>}
+     */
+    const release = async (): Promise<void> => {
+        if (released) {
+            return;
+        }
+
+        released = true;
+
+        await page.close().catch(() => {});
+        state.active--;
+        state.lastUsed = Date.now();
+
+        if (session) {
+            state.sessions--;
+        }
+
+        if (state.active === 0) {
+            state.drained.splice(0).forEach((resolve) => resolve());
+        }
+
+        releaseSlot();
+    };
+
+    return { page, context, release };
+}
+
 /**
  * Run `fn` with a fresh tab in the given profile's browser, then close the tab. Holds one of the MAX_PAGES slots
  * throughout, and restarts or launches the browser first if needed.
@@ -395,43 +485,12 @@ export async function withPage<T>(
     profile: Profile,
     fn: (page: Page, context: BrowserContext) => Promise<T>,
 ): Promise<T> {
-    const state = getState(profile);
-
-    await acquireSlot();
+    const { page, context, release } = await openPage(profile);
 
     try {
-        if (state.restarting) {
-            await state.restarting;
-        }
-
-        if (state.context && restartDue(state)) {
-            const reason = state.pages >= config.restartPages
-                ? `${state.pages} pages`
-                : `${config.restartHours}h uptime`;
-
-            await restart(state, reason);
-        }
-
-        const context = await (state.context ?? launch(state));
-        const page    = await context.newPage();
-
-        state.active++;
-        state.pages++;
-        state.lastUsed = Date.now();
-
-        try {
-            return await fn(page, context);
-        } finally {
-            await page.close().catch(() => {});
-            state.active--;
-            state.lastUsed = Date.now();
-
-            if (state.active === 0) {
-                state.drained.splice(0).forEach((resolve) => resolve());
-            }
-        }
+        return await fn(page, context);
     } finally {
-        releaseSlot();
+        await release();
     }
 }
 

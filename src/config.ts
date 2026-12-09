@@ -103,6 +103,10 @@ export const config = {
     restartHours:      int('RESTART_HOURS', 24),         // 0 disables
     restartPages:      int('RESTART_PAGES', 1000),       // 0 disables
     maxPdfMb:          int('MAX_PDF_MB', 50),
+    // Browser sessions (tabs held open across requests, see session.ts); each takes one of the MAX_PAGES slots
+    maxSessions:       int('MAX_SESSIONS', 2),
+    sessionIdle:       int('SESSION_IDLE', 300),         // Seconds without an action before a session is closed
+    sessionMax:        int('SESSION_MAX', 1800),         // Seconds a session may stay open in all
     // YouTube PO token minters (tabs) open at once; see youtube.ts
     youtubeMaxMinters: Math.max(1, int('YOUTUBE_MAX_MINTERS', 2)),
     screenWidth:       screenWidth || 1920,

@@ -7,6 +7,7 @@ import { config, redact, stripCredentials }                   from './config.ts'
 import { fragmentsToText, pdfToText, selectHtml, toMarkdown } from './convert.ts';
 import { HttpError, render }                                  from './render.ts';
 import type { RenderOptions, Snapshot }                       from './render.ts';
+import type { Profile }                                       from './browser.ts';
 
 /** The output formats, each also the query parameter that names the target URL. */
 export const FORMATS = ['source', 'text', 'markdown', 'screenshot', 'console'] as const;
@@ -110,6 +111,35 @@ function parseHeaders(value: unknown): Record<string, string> {
 }
 
 /**
+ * Read and check the proxy and credential set names.
+ *
+ * @param {{ proxy?: unknown; auth?: unknown }} input The raw values
+ *
+ * @return {Profile}
+ *
+ * @throws {HttpError} 400 if the proxy or credential set is not configured
+ */
+export function parseProfile(input: { proxy?: unknown; auth?: unknown }): Profile {
+    const proxy = String(input.proxy || 'default');
+
+    if (proxy !== 'default' && !(proxy in config.proxies)) {
+        const configured = Object.keys(config.proxies).join(', ') || '(none)';
+
+        throw new HttpError(400, `Unknown proxy "${proxy}". Configured: ${configured}`);
+    }
+
+    const auth = String(input.auth ?? '');
+
+    if (auth && !(auth in config.credentials)) {
+        const configured = Object.keys(config.credentials).join(', ') || '(none)';
+
+        throw new HttpError(400, `Unknown credentials "${auth}". Configured: ${configured}`);
+    }
+
+    return { proxy, auth };
+}
+
+/**
  * Validate and normalise loosely-typed input (query string or MCP arguments) into a request, applying defaults and
  * limits.
  *
@@ -167,21 +197,7 @@ export function buildRequest(input: FetchInput): FetchRequest {
         throw new HttpError(400, 'Only http(s) URLs are allowed');
     }
 
-    const proxy = String(input.proxy || 'default');
-
-    if (proxy !== 'default' && !(proxy in config.proxies)) {
-        const configured = Object.keys(config.proxies).join(', ') || '(none)';
-
-        throw new HttpError(400, `Unknown proxy "${proxy}". Configured: ${configured}`);
-    }
-
-    const auth = String(input.auth ?? '');
-
-    if (auth && !(auth in config.credentials)) {
-        const configured = Object.keys(config.credentials).join(', ') || '(none)';
-
-        throw new HttpError(400, `Unknown credentials "${auth}". Configured: ${configured}`);
-    }
+    const { proxy, auth } = parseProfile(input);
 
     const method = String(input.method || 'GET').toUpperCase();
 
@@ -295,21 +311,53 @@ export async function fetchPage(request: FetchRequest): Promise<FetchResult> {
         headers['X-Warning'] = redact(snapshot.warnings.join('; '));
     }
 
+    return { ...await convert(snapshot, request), headers, snapshot };
+}
+
+/** A converted page. */
+export interface Converted {
+    contentType: string;
+    body:        string | Buffer;
+}
+
+/** What to convert a snapshot to. */
+export interface ConvertOptions {
+    /** source, text or markdown. */
+    format:  Format;
+    /** A CSS selector: return only the matching elements ('' for the whole page). */
+    select:  string;
+    /** Markdown: the main content only (false: the whole page). */
+    article: boolean;
+}
+
+/**
+ * Convert a snapshot to the requested format. PDFs become text (or the file itself for `source`); JSON, text and XML
+ * are returned raw.
+ *
+ * @param {Snapshot}       snapshot The captured page
+ * @param {ConvertOptions} options  The format, selector and article mode
+ *
+ * @return {Promise<Converted>}
+ *
+ * @throws {HttpError} 400 for an invalid selector or format, 404 if `select` matches nothing, 422 for an unreadable PDF
+ */
+export async function convert(
+    snapshot: Snapshot,
+    options: ConvertOptions,
+): Promise<Converted> {
     /**
-     * Build the result with the shared headers and snapshot.
+     * Build the result.
      *
      * @param {string}          contentType The response content type
      * @param {string | Buffer} body        The response body
      *
-     * @return {FetchResult}
+     * @return {Converted}
      */
-    const result = (contentType: string, body: string | Buffer): FetchResult => (
-        { contentType, body, headers, snapshot }
-    );
+    const result = (contentType: string, body: string | Buffer): Converted => ({ contentType, body });
 
     // PDF: raw bytes for `source`, extracted text otherwise
     if (snapshot.kind === 'pdf') {
-        if (request.format === 'source') {
+        if (options.format === 'source') {
             return result('application/pdf', snapshot.body);
         }
 
@@ -331,19 +379,19 @@ export async function fetchPage(request: FetchRequest): Promise<FetchResult> {
 
     let fragments: string[] | undefined;
 
-    if (request.select) {
+    if (options.select) {
         try {
-            fragments = selectHtml(snapshot.html, request.select, baseUrl);
+            fragments = selectHtml(snapshot.html, options.select, baseUrl);
         } catch (error: unknown) {
             throw new HttpError(400, error instanceof Error ? error.message : String(error));
         }
 
         if (!fragments.length) {
-            throw new HttpError(404, `No element matches: ${request.select}`);
+            throw new HttpError(404, `No element matches: ${options.select}`);
         }
     }
 
-    switch (request.format) {
+    switch (options.format) {
         case 'source':
             return result('text/html; charset=utf-8', fragments ? fragments.join('\n') : snapshot.html);
 
@@ -354,14 +402,14 @@ export async function fetchPage(request: FetchRequest): Promise<FetchResult> {
         }
 
         case 'markdown': {
-            const { title, markdown } = toMarkdown(snapshot.html, baseUrl, fragments, request.article);
+            const { title, markdown } = toMarkdown(snapshot.html, baseUrl, fragments, options.article);
             const top                 = heading(title || snapshot.title, snapshot.finalUrl);
 
             return result('text/markdown; charset=utf-8', `${top}\n${markdown}`);
         }
     }
 
-    throw new HttpError(400, `Unknown format: ${request.format}`);
+    throw new HttpError(400, `Unknown format: ${options.format}`);
 }
 
 /**
