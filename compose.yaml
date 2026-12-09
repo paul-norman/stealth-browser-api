@@ -1,0 +1,24 @@
+services:
+  patchright:
+    build: .
+    image: stealth-browser-api:latest
+    container_name: patchright
+    restart: unless-stopped
+    # Bound to localhost only: the browser can reach anything this host can (incl. your LAN).
+    # Host port: set PATCHRIGHT_PORT in .env (or the environment); the container always uses 3000.
+    ports:
+      - "127.0.0.1:${PATCHRIGHT_PORT:-3000}:3000"
+    shm_size: 1gb
+    environment:
+      MAX_PAGES: 4
+      CHALLENGE_WAIT: 20000
+      CACHE_TTL: 600            # seconds; 0 disables the snapshot cache
+      RESTART_HOURS: 24         # restart Chrome periodically (it leaks memory)
+      RESTART_PAGES: 1000
+      # API_TOKEN: change-me    # require "Authorization: Bearer <token>" or ?token=<token>
+      # PROXY: http://user:pass@host:8080                       # route everything through a proxy
+      # PROXIES: '{"resi":"http://user:pass@host:8080"}'        # named proxies, chosen with ?proxy=resi
+      # HTTP auth (Basic/Digest), chosen with ?auth=intranet; only ever sent to that origin:
+      # CREDENTIALS: '{"intranet":{"origin":"https://intranet.example","username":"me","password":"secret"}}'
+    volumes:
+      - ./data:/data

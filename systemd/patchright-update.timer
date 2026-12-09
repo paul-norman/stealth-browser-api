@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly update of the Patchright fetch service
+
+[Timer]
+OnCalendar=Mon *-*-* 10:00
+# Run at the next start if the machine (or WSL) was off at that time
+Persistent=true
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Update the Patchright fetch service (latest Chrome, base image, cookie-banner rules)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/var/www/patchright/update.sh --autoconsent
+TimeoutStartSec=45min
+Nice=10
