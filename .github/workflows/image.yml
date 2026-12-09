@@ -1,0 +1,100 @@
+# Builds the image, checks it works, and publishes it to ghcr.io/<owner>/stealth-browser-api, for hosts that pull
+# ready-built images rather than building (e.g. a NAS).
+#
+#   On a version tag (v1.0.0):  tags 1.0.0, <date> and latest
+#   Weekly, and by hand:        tags <date> and latest, with the latest Chrome stable and Debian fixes (as update.sh)
+#
+# Pin a build by digest: ghcr.io/<owner>/stealth-browser-api:2026-12-14@sha256:…
+
+name: Image
+
+on:
+  push:
+    tags: ['v*']
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: image
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value={{date 'YYYY-MM-DD'}}
+            type=raw,value=latest
+
+      # Build into the local Docker first, so it can be tested before anything is published
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: stealth-browser-api:test
+          build-args: REFRESH=${{ github.run_id }}
+
+      - name: Test
+        run: |
+          docker run -d --name test --shm-size 1g -p 127.0.0.1:3000:3000 stealth-browser-api:test
+
+          for _ in $(seq 90); do
+              curl -sf --max-time 2 http://127.0.0.1:3000/health >/dev/null && break
+              sleep 1
+          done
+
+          fail() {
+              echo "::error::$1"
+              docker logs --tail 50 test
+              exit 1
+          }
+
+          curl -sf http://127.0.0.1:3000/health || fail 'The service did not become healthy'
+
+          curl -s --max-time 120 'http://127.0.0.1:3000/?markdown=https://example.com/' \
+              | grep -q 'Example Domain' || fail 'A fetch of example.com failed'
+
+          session=$(curl -s --max-time 120 -X POST http://127.0.0.1:3000/session -d '{"url":"https://example.com/"}' \
+              | grep -o 's_[0-9a-f]*' | head -n 1)
+
+          [ -n "${session}" ] || fail 'A session did not open'
+
+          curl -s --max-time 60 -X POST "http://127.0.0.1:3000/session/${session}" -d '{"action":"snapshot"}' \
+              | grep -q 'ref=' || fail 'A session snapshot had no refs'
+
+          curl -s --max-time 30 -X DELETE "http://127.0.0.1:3000/session/${session}" >/dev/null
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The same build again, from the builder's cache (so the same Chrome), now pushed with its tags
+      - name: Publish
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: REFRESH=${{ github.run_id }}

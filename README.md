@@ -17,6 +17,12 @@ If you need a different port, add `PATCHRIGHT_PORT=3917` to a `.env` file, or:
 PATCHRIGHT_PORT=3917 docker compose up -d
 ```
 
+A ready-built image is also published, for hosts that pull rather than build (`linux/amd64` only, as Chrome is). `.github/workflows/image.yml` builds it on each version tag and weekly (the latest Chrome stable and Debian fixes), tests it, and tags it with the version, the date and `latest`. Pin a build by its digest:
+
+```bash
+docker pull ghcr.io/paul-norman/stealth-browser-api:latest
+```
+
 Tell Claude that there's an MCP server *(with your port, if you changed it)*:
 
 ```bash
