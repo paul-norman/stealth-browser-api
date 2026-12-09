@@ -89,6 +89,9 @@ let openingNow                              = 0;
  *
  * Kept as plain JavaScript in a string: it is not part of this program and must not change when the TypeScript does.
  * Being inside a template literal, it cannot use template literals itself.
+ *
+ * KEY and REQUEST_KEY are not secrets: they are the public API key and request key of BotGuard (Google's attestation
+ * API), the same ones YouTube's own web player sends, and are also published in BgUtils (src/utils/constants.ts).
  */
 const PAGE_SCRIPT = String.raw`(() => {
     const REQUEST     = '%REQUEST%';
