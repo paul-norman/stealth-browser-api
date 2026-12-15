@@ -359,7 +359,7 @@ async function read(session: Session, input: ActionInput, timeout: number): Prom
         snapshot = session.document;
     } else {
         const html  = await safeContent(page);
-        const text  = await page.evaluate(() => document.body?.innerText ?? '', undefined, undefined, true)
+        const text  = await page.evaluate(() => document.body?.innerText ?? '', undefined, { isolatedContext: true })
             .catch(() => '');
         const title = await page.title().catch(() => '');
 
@@ -420,8 +420,8 @@ async function evaluate(session: Session, input: ActionInput, timeout: number): 
         throw new HttpError(413, `The script is longer than ${MAX_SCRIPT_CHARS} characters`);
     }
 
-    // Isolated world (true): never the page's main world, where it could be detected
-    const value = await session.page.evaluate(`(async () => {\n${script}\n})()`, undefined, undefined, true)
+    // The isolated world: never the page's main world, where it could be detected
+    const value = await session.page.evaluate(`(async () => {\n${script}\n})()`, undefined, { isolatedContext: true })
         .catch((error: unknown) => {
             const message = error instanceof Error ? error.message.split('\n')[0] : String(error);
 
@@ -484,7 +484,8 @@ async function domReady(page: Page, timeout: number): Promise<void> {
     const deadline = Date.now() + timeout;
 
     while (Date.now() < deadline) {
-        const state = await page.evaluate(() => document.readyState, undefined, undefined, true).catch(() => 'loading');
+        const state = await page.evaluate(() => document.readyState, undefined, { isolatedContext: true })
+            .catch(() => 'loading');
 
         if (state !== 'loading') {
             return;
@@ -612,7 +613,7 @@ async function perform(session: Session, action: Action, input: ActionInput): Pr
                 } else if (bool(input.bottom, false)) {
                     await scrollToBottom(page);
                 } else {
-                    const height = await page.evaluate(() => window.innerHeight, undefined, undefined, true)
+                    const height = await page.evaluate(() => window.innerHeight, undefined, { isolatedContext: true })
                         .catch(() => 800);
 
                     await wheelScroll(page, num(input.by, Math.round(height * 0.8), -100000, 100000));

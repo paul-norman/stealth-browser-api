@@ -165,7 +165,7 @@ export async function handleConsent(page: Page): Promise<ConsentResult> {
                 let result: unknown = false;
 
                 try {
-                    result = await frame.evaluate(String(message.code), undefined, undefined, false);
+                    result = await frame.evaluate(String(message.code), undefined, { isolatedContext: false });
                 } catch {
                     // Leave it false
                 }

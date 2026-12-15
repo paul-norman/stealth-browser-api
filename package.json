@@ -14,7 +14,7 @@
         "@modelcontextprotocol/sdk": "^1.32.2",
         "@mozilla/readability": "^0.6.0",
         "linkedom": "^0.18.15",
-        "patchright": "^1.64.3",
+        "patchright": "^1.66.0",
         "turndown": "^7.2.5",
         "turndown-plugin-gfm": "^1.0.2",
         "unpdf": "^2.2.3",
