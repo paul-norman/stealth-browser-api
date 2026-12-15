@@ -14,6 +14,7 @@
  * an `X-Admin` header, which other sites' pages cannot send, so a page elsewhere can't use a signed-in browser's
  * cookie.
  */
+import { execFile }                                 from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import fs                                           from 'node:fs';
 import type { IncomingMessage, ServerResponse }     from 'node:http';
@@ -43,6 +44,41 @@ const VERSION = (() => {
         return '?';
     }
 })();
+
+/** The versions of the software the service runs, as the page shows them. */
+interface Versions {
+    chrome:      string;
+    patchright:  string;
+    autoconsent: string;
+}
+
+let versions: Promise<Versions> | null = null;
+
+/**
+ * The versions of Chrome, Patchright and autoconsent (as update.sh reports them), found once: they only change with a
+ * new image. `?` where one can't be read.
+ *
+ * @return {Promise<Versions>}
+ */
+function softwareVersions(): Promise<Versions> {
+    const pkg = (name: string): string => {
+        try {
+            const file = new URL(`../node_modules/${name}/package.json`, import.meta.url);
+
+            return String(JSON.parse(fs.readFileSync(file, 'utf8')).version);
+        } catch {
+            return '?';
+        }
+    };
+
+    versions ??= new Promise<string>((resolve) => {
+        execFile('google-chrome', ['--version'], { timeout: 10_000 }, (error, stdout) => {
+            resolve(error ? '?' : stdout.trim().split(/\s+/).pop() ?? '?');
+        });
+    }).then((chrome) => ({ chrome, patchright: pkg('patchright'), autoconsent: pkg('@duckduckgo/autoconsent') }));
+
+    return versions;
+}
 
 /** The cookie that marks a signed-in browser: a hash of the token, so the token itself is never stored there. */
 const SIGNED_IN = config.apiToken
@@ -225,14 +261,15 @@ function html(
 /**
  * Everything the page shows.
  *
- * @return {Record<string, unknown>}
+ * @return {Promise<Record<string, unknown>>}
  */
-function state(): Record<string, unknown> {
+async function state(): Promise<Record<string, unknown>> {
     const pages = stats();
 
     return {
         version:  VERSION,
         node:     process.version,
+        software: await softwareVersions(),
         uptimeS:  Math.round((Date.now() - STARTED) / 1000),
         signOut:  Boolean(config.apiToken),
         memory:   {
@@ -410,7 +447,7 @@ export async function handleAdmin(request: IncomingMessage, response: ServerResp
         }
 
         if (path === '/admin/state' && method === 'GET') {
-            return json(response, 200, state());
+            return json(response, 200, await state());
         }
 
         if (path === '/admin/youtube.png' && method === 'GET') {
@@ -613,7 +650,9 @@ const SCRIPT = String.raw`
 
     const draw = (s) => {
         last = s;
-        $('version').textContent = 'v' + s.version + ' · up ' + dur(s.uptimeS) + ' · Node ' + s.node;
+        $('version').textContent = 'v' + s.version + ' · Chrome ' + s.software.chrome + ' · Patchright '
+            + s.software.patchright + ' · autoconsent ' + s.software.autoconsent + ' · Node ' + s.node
+            + ' · up ' + dur(s.uptimeS);
         $('signout').hidden = !s.signOut;
 
         const st = s.settings;

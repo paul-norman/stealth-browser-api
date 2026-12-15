@@ -236,7 +236,7 @@ For uTube and similar YouTube clients: BotGuard, YouTube's attestation, run in a
 
 `/admin` shows what the service is doing and lets you look after it from a browser, without a shell on its host:
 
-- **Overview**: pages open and waiting, sessions, the cache, memory and load, and the settings that shape them (proxy and credential set names only, never their URLs or passwords).
+- **Overview**: the versions of Chrome, Patchright and autoconsent (in the header), pages open and waiting, sessions, the cache, memory and load, and the settings that shape them (proxy and credential set names only, never their URLs or passwords).
 - **Browsers** (with their next automatic restart) and **sessions**: restart a browser (its sessions close; pages loading in it finish first), close every session, clear the cache.
 - **YouTube**: the browser and its profile, the open minters, and the last 20 attestations with their integrity token lengths (YouTube has accepted tokens of 84 or 88 characters, and rejected every one of 92). **Test an attestation** opens a minter and closes it again at once, leaving the open ones alone. **Show the YouTube tab** is a screenshot of the newest minter's tab: a consent page, a "confirm you're not a bot" page or an error shows there. **Restart its browser** closes it and its minters (clients open new ones); **reset its profile** deletes `<PROFILE_DIR>-youtube` too, so the next minter starts from a new Chrome identity, beyond what `{"fresh": true}`'s cleared cookies give.
 - **Log**: the last 300 lines (kept in memory, as redacted as the container's), with a filter.
