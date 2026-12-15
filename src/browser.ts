@@ -523,6 +523,26 @@ setInterval(() => {
 }, 60_000).unref();
 
 /**
+ * Restart one browser now (from the admin page): it closes once its open pages have finished, ending any sessions in
+ * it, and the next request launches it again.
+ *
+ * @param {string} name The browser's profile name, as stats() gives it
+ *
+ * @return {Promise<void>} Resolves once the old browser is closed
+ *
+ * @throws {Error} If no browser of that name is running
+ */
+export async function restartBrowser(name: string): Promise<void> {
+    const state = states.get(name);
+
+    if (!state?.context) {
+        throw new Error(`No browser [${name}] is running`);
+    }
+
+    await restart(state, 'asked to on the admin page');
+}
+
+/**
  * Close every browser (on shutdown).
  *
  * @return {Promise<void>}

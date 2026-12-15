@@ -232,6 +232,23 @@ For uTube and similar YouTube clients: BotGuard, YouTube's attestation, run in a
 - BotGuard runs in the page's main world, as YouTube's own does: injected with the page's script nonce through a randomly named Trusted Types policy, state kept in a closure, reached through randomly named DOM events. Nothing else runs in the main world.
 - Run it on the same internet connection as the client that streams, and set `API_TOKEN` if anything other than localhost can reach it. Tokens are never logged.
 
+## Admin page
+
+`/admin` shows what the service is doing and lets you look after it from a browser, without a shell on its host:
+
+- **Overview**: pages open and waiting, sessions, the cache, memory and load, and the settings that shape them (proxy and credential set names only, never their URLs or passwords).
+- **Browsers** (with their next automatic restart) and **sessions**: restart a browser (its sessions close; pages loading in it finish first), close every session, clear the cache.
+- **YouTube**: the browser and its profile, the open minters, and the last 20 attestations with their integrity token lengths (YouTube has accepted tokens of 84 or 88 characters, and rejected every one of 92). **Test an attestation** opens a minter and closes it again at once, leaving the open ones alone. **Show the YouTube tab** is a screenshot of the newest minter's tab: a consent page, a "confirm you're not a bot" page or an error shows there. **Restart its browser** closes it and its minters (clients open new ones); **reset its profile** deletes `<PROFILE_DIR>-youtube` too, so the next minter starts from a new Chrome identity, beyond what `{"fresh": true}`'s cleared cookies give.
+- **Log**: the last 300 lines (kept in memory, as redacted as the container's), with a filter.
+
+It is on when `API_TOKEN` is set: you sign in with the token, and the browser keeps a cookie (`HttpOnly`, `SameSite=Strict`, a hash of the token rather than the token) for 30 days. Programs can send `Authorization: Bearer <token>` instead. Without a token, `API_ADMIN=1` turns it on for anyone who can reach the port; with neither, `/admin` is a 404. Its actions only answer requests with an `X-Admin: 1` header, which pages on other sites can't send, so a signed-in browser can't be made to use them from elsewhere.
+
+| Request | |
+|---|---|
+| `GET /admin/state` | Everything the page shows, as JSON |
+| `POST /admin/action` + `X-Admin: 1` | `{"action": "restart-browser", "name": "default"}`, or `close-sessions`, `clear-cache`, `test-attestation`, `restart-youtube`, `reset-youtube` |
+| `GET /admin/youtube.png` | The newest minter's tab, as a PNG (`404` with no minter open) |
+
 ## Environment
 
 | Variable          | Default                         |                                                                          |
@@ -249,7 +266,8 @@ For uTube and similar YouTube clients: BotGuard, YouTube's attestation, run in a
 | `PROXY`           | —                               | Proxy for everything: `http://user:pass@host:port`, `socks5://host:port` |
 | `PROXIES`         | `{}`                            | Named proxies as JSON, chosen per request with `?proxy=<name>`           |
 | `CREDENTIALS`     | `{}`                            | Named HTTP auth sets as JSON, chosen with `?auth=<name>` (see above)     |
-| `API_TOKEN`       | —                               | Require a token                                                          |
+| `API_TOKEN`       | —                               | Require a token (and turn on the [admin page](#admin-page), signed in with it) |
+| `API_ADMIN`       | —                               | `1`: turn on the [admin page](#admin-page) without a token (open to anyone who can reach the port) |
 | `MAX_SESSIONS`    | `2`                             | [Sessions](#sessions) open at once; each takes a `MAX_PAGES` slot        |
 | `SESSION_IDLE`    | `300`                           | Seconds without an action before a session closes (`0` = never)          |
 | `SESSION_MAX`     | `1800`                          | Seconds a session may stay open in all (`0` = no limit)                  |
@@ -295,7 +313,7 @@ Node 26 runs the TypeScript directly (type stripping), so there is no build step
 
 ## Security
 
-The browser can reach anything the host can, including your LAN, `localhost` services and cloud metadata endpoints, and with `method` it can POST to them or DELETE on them, not just read. Sessions give the same reach, and a session's `evaluate` can run any script with the browser's cookies for the site it is on. `compose.yaml` therefore binds to `127.0.0.1` only. If you expose it more widely, set `API_TOKEN`.
+The browser can reach anything the host can, including your LAN, `localhost` services and cloud metadata endpoints, and with `method` it can POST to them or DELETE on them, not just read. Sessions give the same reach, and a session's `evaluate` can run any script with the browser's cookies for the site it is on. `compose.yaml` therefore binds to `127.0.0.1` only. If you expose it more widely, set `API_TOKEN`. The same goes for the [admin page](#admin-page): with `API_ADMIN=1` and no token, anyone who can reach the port can restart its browsers and reset its YouTube profile.
 
 ## Updates
 

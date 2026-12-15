@@ -132,3 +132,17 @@ export function cacheSet(key: string, snapshot: Snapshot): void {
 export function cacheStats(): CacheStats {
     return { entries: entries.size, mb: Math.round(totalBytes / 1024 / 1024 * 10) / 10 };
 }
+
+/**
+ * Empty the cache (from the admin page).
+ *
+ * @return {number} How many entries were dropped
+ */
+export function cacheClear(): number {
+    const dropped = entries.size;
+
+    entries.clear();
+    totalBytes = 0;
+
+    return dropped;
+}

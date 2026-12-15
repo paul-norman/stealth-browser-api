@@ -1,6 +1,7 @@
 /**
  * Environment configuration, read once at startup, plus logging and credential redaction.
  */
+import { format } from 'node:util';
 
 /** One named set of HTTP (Basic / Digest) credentials, from CREDENTIALS. */
 export interface Credentials {
@@ -86,6 +87,15 @@ function readCredentials(): Record<string, Credentials> {
     return out;
 }
 
+/**
+ * Read a yes / no environment variable: `1`, `true`, `yes` and `on` (any case) are yes.
+ *
+ * @param {string} name The environment variable name
+ *
+ * @return {boolean}
+ */
+const flag = (name: string): boolean => /^(1|true|yes|on)$/i.test(process.env[name] ?? '');
+
 const [screenWidth, screenHeight] = (process.env.SCREEN ?? '1920x1080x24').split('x').map(Number);
 
 /** The configuration, from the environment. */
@@ -93,6 +103,9 @@ export const config = {
     host:              process.env.HOST ?? '0.0.0.0',
     port:              int('PORT', 3000),
     apiToken:          process.env.API_TOKEN ?? '',
+    // The admin page (/admin): on when API_TOKEN is set (it signs in with the token), or with API_ADMIN=1 (without a
+    // token, anyone who can reach the port can use it)
+    adminEnabled:      Boolean(process.env.API_TOKEN) || flag('API_ADMIN'),
     profileDir:        process.env.PROFILE_DIR ?? '/data/profile',
     maxPages:          int('MAX_PAGES', 4),
     challengeWait:     int('CHALLENGE_WAIT', 20000),
@@ -156,8 +169,13 @@ export function stripCredentials(url: string): string {
     }
 }
 
+/** How many log lines are kept in memory, for the admin page. */
+const LOG_KEEP = 500;
+
+const recent: string[] = [];
+
 /**
- * Log a line to stdout, prefixed with an ISO timestamp. Passwords in URLs are redacted.
+ * Log a line to stdout, prefixed with an ISO timestamp, and keep it for the admin page. Passwords in URLs are redacted.
  *
  * @param {...unknown} args The values to log
  *
@@ -167,6 +185,21 @@ export const log = (...args: unknown[]): void => {
     const clean = args.map((arg) => (
         typeof arg === 'string' ? redact(arg) : arg instanceof Error ? redact(arg.stack ?? arg.message) : arg
     ));
+    const at    = new Date().toISOString();
 
-    console.log(new Date().toISOString(), ...clean);
+    console.log(at, ...clean);
+    recent.push(redact(`${at} ${format(...clean)}`));
+
+    if (recent.length > LOG_KEEP) {
+        recent.splice(0, recent.length - LOG_KEEP);
+    }
 };
+
+/**
+ * The last log lines (up to 500), oldest first.
+ *
+ * @return {string[]}
+ */
+export function recentLog(): string[] {
+    return [...recent];
+}

@@ -12,6 +12,7 @@
  *   POST /mcp              MCP (Streamable HTTP) with fetch_page and browser_* tools
  *   /youtube/minters       YouTube PO token minters (see youtube.ts)
  *   GET /health            Status
+ *   /admin                 The admin page (see admin.ts): on with API_TOKEN or API_ADMIN=1
  *
  * Options go BEFORE the action parameter, because everything after `markdown=` (etc.) is taken as the target URL, so it
  * need not be URL-encoded:
@@ -21,6 +22,7 @@
 import { createServer }                              from 'node:http';
 import type { IncomingMessage, ServerResponse }      from 'node:http';
 import { openBrowserSession, runAction }             from './actions.ts';
+import { handleAdmin }                               from './admin.ts';
 import type { ActionResult }                         from './actions.ts';
 import { closeAll, stats, warmUp }                   from './browser.ts';
 import { cacheStats }                                from './cache.ts';
@@ -241,8 +243,8 @@ async function handleSession(request: IncomingMessage, response: ServerResponse,
 }
 
 /**
- * Route requests: /health (no token needed), /mcp, /youtube, and the fetch API on / (GET with a query string, or POST
- * with JSON).
+ * Route requests: /health (no token needed), /admin (signs in by itself), /mcp, /youtube, and the fetch API on / (GET
+ * with a query string, or POST with JSON).
  */
 const server = createServer(async (request, response) => {
     const path = (request.url ?? '/').split('?')[0];
@@ -257,6 +259,21 @@ const server = createServer(async (request, response) => {
         };
 
         return send(response, 200, 'application/json', JSON.stringify(health));
+    }
+
+    // The admin page signs in with the token itself (a form and a cookie), so it comes before the token check
+    if (path === '/admin' || path.startsWith('/admin/')) {
+        try {
+            return await handleAdmin(request, response, path);
+        } catch (error: unknown) {
+            log(`admin page error: ${redact(error instanceof Error ? error.message : String(error))}`);
+
+            if (!response.headersSent) {
+                return send(response, 500, 'text/plain', 'Admin page error\n');
+            }
+
+            return;
+        }
     }
 
     if (!authorised(request)) {

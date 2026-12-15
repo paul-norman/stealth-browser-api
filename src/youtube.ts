@@ -23,6 +23,7 @@
  * that plays.
  */
 import { randomBytes }                          from 'node:crypto';
+import fs                                       from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { chromium }                             from 'patchright';
 import type { BrowserContext, Page }            from 'patchright';
@@ -35,6 +36,7 @@ const ATTEST_TIMEOUT_MS = 60_000;
 const MINT_TIMEOUT_MS   = 10_000;
 const IDLE_CLOSE_MS     = 15 * 60_000;
 const MAX_BODY_BYTES    = 64 * 1024;
+const HISTORY_KEEP      = 20;
 
 interface Minter {
     id:          string;
@@ -62,6 +64,34 @@ interface MinterDescription {
     mints:                number;
 }
 
+/** One attestation (a minter opening), for the admin page. */
+export interface Attestation {
+    /** When it finished, as a Date.now() timestamp. */
+    at:        number;
+    ok:        boolean;
+    /** The integrity token's length, when it worked. */
+    itLength?: number;
+    secs:      number;
+    /** Whether YouTube's cookies were cleared first. */
+    fresh:     boolean;
+    /** A test from the admin page (closed again at once). */
+    test:      boolean;
+    error?:    string;
+}
+
+/** The YouTube browser in detail, for the admin page. */
+export interface YouTubeAdmin {
+    /** Whether the YouTube browser is running. */
+    browser:      boolean;
+    profileDir:   string;
+    /** Whether the profile directory exists (it doesn't after a reset, until the browser starts again). */
+    profile:      boolean;
+    maxMinters:   number;
+    minters:      MinterDescription[];
+    /** The last attestations, newest first. */
+    attestations: Attestation[];
+}
+
 /** Minter counts, for the health endpoint. */
 export interface YouTubeStats {
     /** Whether the YouTube browser is running. */
@@ -75,6 +105,7 @@ interface TrustedTypes {
 }
 
 const minters = new Map<string, Minter>();
+const history: Attestation[] = [];
 
 let context: Promise<BrowserContext> | null = null;
 let emptySince                              = Date.now();
@@ -392,11 +423,12 @@ function randomName(): string {
  * Open a minter: a youtube.com tab, attested. Opening is one at a time, and the oldest minter is closed when
  * YOUTUBE_MAX_MINTERS are open.
  *
- * @param {boolean} fresh Clear the browser's cookies first (a new visitor identity)
+ * @param {boolean} fresh        Clear the browser's cookies first (a new visitor identity)
+ * @param {boolean} [test=false] A test from the admin page: no minter is closed to make room for it
  *
  * @return {Promise<Minter>}
  */
-function open(fresh: boolean): Promise<Minter> {
+function open(fresh: boolean, test = false): Promise<Minter> {
     const run = opening.then(async () => {
         openingNow++;
 
@@ -406,7 +438,7 @@ function open(fresh: boolean): Promise<Minter> {
             await ctx.clearCookies();
         }
 
-        while (minters.size >= config.youtubeMaxMinters) {
+        while (!test && minters.size >= config.youtubeMaxMinters) {
             const oldest = [...minters.values()].sort((a, b) => a.createdAt - b.createdAt)[0];
 
             await close(oldest, 'too many open');
@@ -478,16 +510,20 @@ function open(fresh: boolean): Promise<Minter> {
             const cookies = fresh ? ', fresh cookies' : '';
 
             log(`YouTube minter ${m.id} open (integrity token length ${m.itLength}, ${secs} s${cookies})`);
+            remember({ at: now, ok: true, itLength: m.itLength, secs, fresh, test });
 
             return m;
         } catch (error: unknown) {
             await page.close().catch(() => {});
 
+            const secs    = Math.round((Date.now() - started) / 1000);
+            const message = error instanceof Error ? error.message : String(error);
+
+            remember({ at: Date.now(), ok: false, secs, fresh, test, error: message });
+
             if (error instanceof HttpError) {
                 throw error;
             }
-
-            const message = error instanceof Error ? error.message : String(error);
 
             throw new HttpError(502, `could not open a minter: ${message}`);
         }
@@ -499,6 +535,18 @@ function open(fresh: boolean): Promise<Minter> {
     opening = run.catch(() => {});
 
     return run;
+}
+
+/**
+ * Keep an attestation for the admin page (the last HISTORY_KEEP).
+ *
+ * @param {Attestation} a The attestation
+ *
+ * @return {void}
+ */
+function remember(a: Attestation): void {
+    history.unshift(a);
+    history.splice(HISTORY_KEEP);
 }
 
 /**
@@ -547,6 +595,90 @@ export async function closeYouTube(): Promise<void> {
     context = null;
     minters.clear();
     await (await old?.catch(() => null))?.close().catch(() => {});
+}
+
+// ---------------------------------------------------------------------------------------------
+// Admin page
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Open a minter and close it again at once, to see whether YouTube's attestation works and how long the integrity
+ * token is. Open minters are left alone: the test may make one more than YOUTUBE_MAX_MINTERS for a few seconds.
+ *
+ * @return {Promise<Attestation>}
+ *
+ * @throws {HttpError} 502 if the attestation fails
+ */
+export async function testAttestation(): Promise<Attestation> {
+    const m = await open(false, true);
+
+    await close(m, 'admin page test');
+
+    return history[0];
+}
+
+/**
+ * Close the YouTube browser (its minters with it: the clients that use them open new ones), and with `reset`, delete
+ * its profile too, so the next minter starts from a new Chrome identity: no cookies, storage or history at all. Waits
+ * for a minter being opened to finish first.
+ *
+ * @param {boolean} reset Delete the profile as well
+ *
+ * @return {Promise<boolean>} Whether the browser was running
+ */
+export function restartYouTube(reset: boolean): Promise<boolean> {
+    const run = opening.then(async () => {
+        const old = context;
+        const dir = `${config.profileDir}-youtube`;
+
+        context = null;
+        minters.clear();
+        emptySince = Date.now();
+        await (await old?.catch(() => null))?.close().catch(() => {});
+
+        if (reset) {
+            await fs.promises.rm(dir, { recursive: true, force: true });
+            log(`YouTube profile deleted (${dir}): the next minter starts from a new browser identity`);
+        } else if (old) {
+            log('Chrome [youtube] closed from the admin page');
+        }
+
+        return Boolean(old);
+    });
+
+    opening = run.catch(() => {});
+
+    return run;
+}
+
+/**
+ * A screenshot of the newest minter's youtube.com tab, to see what YouTube is showing it (a consent page, a "confirm
+ * you're not a bot" page, an error).
+ *
+ * @return {Promise<Buffer | null>} The PNG, or null if no minter is open
+ */
+export async function youtubeScreenshot(): Promise<Buffer | null> {
+    const newest = [...minters.values()].sort((a, b) => b.createdAt - a.createdAt)[0];
+
+    return newest ? newest.page.screenshot({ timeout: 15_000 }) : null;
+}
+
+/**
+ * The YouTube browser in detail, for the admin page.
+ *
+ * @return {YouTubeAdmin}
+ */
+export function youtubeAdmin(): YouTubeAdmin {
+    const profileDir = `${config.profileDir}-youtube`;
+
+    return {
+        browser:      Boolean(context),
+        profileDir,
+        profile:      fs.existsSync(profileDir),
+        maxMinters:   config.youtubeMaxMinters,
+        minters:      [...minters.values()].map(describe),
+        attestations: [...history],
+    };
 }
 
 // ---------------------------------------------------------------------------------------------
