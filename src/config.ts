@@ -96,6 +96,22 @@ function readCredentials(): Record<string, Credentials> {
  */
 const flag = (name: string): boolean => /^(1|true|yes|on)$/i.test(process.env[name] ?? '');
 
+/**
+ * Read a comma-separated list of whole numbers from an environment variable.
+ *
+ * @param {string}   name     The environment variable name
+ * @param {number[]} fallback The list to use if it is unset
+ *
+ * @return {number[]}
+ */
+const ints = (name: string, fallback: number[]): number[] => {
+    const value = process.env[name];
+
+    return value === undefined
+        ? fallback
+        : value.split(',').map((n) => parseInt(n.trim())).filter((n) => !Number.isNaN(n));
+};
+
 const [screenWidth, screenHeight] = (process.env.SCREEN ?? '1920x1080x24').split('x').map(Number);
 
 /** The configuration, from the environment. */
@@ -122,6 +138,8 @@ export const config = {
     sessionMax:        int('SESSION_MAX', 1800),         // Seconds a session may stay open in all
     // YouTube PO token minters (tabs) open at once; see youtube.ts
     youtubeMaxMinters: Math.max(1, int('YOUTUBE_MAX_MINTERS', 2)),
+    // Integrity token lengths YouTube rejects: a minter with one is replaced by one more attestation (see youtube.ts)
+    youtubeBadIts:     ints('YOUTUBE_BAD_IT_LENGTHS', [92]),
     screenWidth:       screenWidth || 1920,
     screenHeight:      screenHeight || 1080,
     // Default proxy for every request, e.g. http://user:pass@host:8080 or socks5://host:1080

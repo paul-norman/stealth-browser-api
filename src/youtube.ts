@@ -11,7 +11,9 @@
  * content binding (a video ID) into a PO token without any further network traffic. Tokens only work together with the
  * tab's visitor data, which is returned when the minter opens.
  *
- * jsdom attestations are rejected by YouTube (since about December 2026); real Chrome's pass.
+ * jsdom attestations are rejected by YouTube (since about December 2026); real Chrome's pass. Even so, some of real
+ * Chrome's integrity tokens come out with a length YouTube rejects (92): such a minter is replaced by one more
+ * attestation before the client sees it (YOUTUBE_BAD_IT_LENGTHS).
  *
  * Stealth: BotGuard runs in the page's main world, as YouTube's own would. The code is injected with the page's script
  * nonce, keeps its state in a closure (no globals), and is reached through DOM events with random names. Nothing else
@@ -37,6 +39,14 @@ const MINT_TIMEOUT_MS   = 10_000;
 const IDLE_CLOSE_MS     = 15 * 60_000;
 const MAX_BODY_BYTES    = 64 * 1024;
 const HISTORY_KEEP      = 20;
+
+/**
+ * Integrity token lengths YouTube has rejected every time (YOUTUBE_BAD_IT_LENGTHS): 92, from December 2026
+ * (bgutil-ytdlp-pot-provider#285; the good ones were 84 and 88). About half of all attestations came out like that,
+ * apparently at random, so a minter whose token has such a length is replaced by one more attestation before the
+ * client sees it.
+ */
+const BAD_IT_LENGTHS: ReadonlySet<number> = new Set(config.youtubeBadIts);
 
 interface Minter {
     id:          string;
@@ -76,6 +86,8 @@ export interface Attestation {
     fresh:     boolean;
     /** A test from the admin page (closed again at once). */
     test:      boolean;
+    /** A second attestation, after the first one's integrity token had a length YouTube rejects. */
+    retry:     boolean;
     error?:    string;
 }
 
@@ -420,8 +432,108 @@ function randomName(): string {
 }
 
 /**
+ * One attestation: a new youtube.com tab, BotGuard run in it, and the minter it makes (recorded for the admin page).
+ *
+ * @param {BrowserContext} ctx   The YouTube browser
+ * @param {boolean}        fresh Whether its cookies were just cleared, for the log
+ * @param {boolean}        test  A test from the admin page
+ * @param {boolean}        retry A second attempt, after a bad integrity token
+ *
+ * @return {Promise<Minter>}
+ *
+ * @throws {HttpError} 502 if the page or the attestation fails
+ */
+async function attest(ctx: BrowserContext, fresh: boolean, test: boolean, retry: boolean): Promise<Minter> {
+    const started = Date.now();
+    const page    = await ctx.newPage();
+    const home    = 'https://www.youtube.com/';
+    const loading = { waitUntil: 'domcontentloaded', timeout: config.defaultTimeout } as const;
+
+    try {
+        await page.goto(home, loading);
+        await handleConsent(page);
+
+        if (!page.url().startsWith(home)) {
+            await page.goto(home, loading);
+        }
+
+        // Let the page settle, as a person's would before anything plays
+        await page.waitForTimeout(2000);
+
+        const names  = { request: randomName(), reply: randomName() };
+        const script = PAGE_SCRIPT
+            .replace('%REQUEST%', names.request)
+            .replace('%REPLY%', names.reply)
+            .replace('%POLICY%', randomName());
+
+        // Inserted from the isolated world, but runs in the main world: with the page's own
+        // nonce, so YouTube's Content Security Policy lets it run, and through a Trusted Types
+        // policy (YouTube requires them for scripts). Removed once it has run.
+        await page.evaluate(({ code, policy }) => {
+            const s     = document.createElement('script');
+            const nonce = (document.querySelector('script[nonce]') as HTMLScriptElement | null)?.nonce;
+            const tt    = (window as unknown as { trustedTypes?: TrustedTypes }).trustedTypes;
+
+            if (nonce) {
+                s.nonce = nonce;
+            }
+
+            s.textContent = tt
+                ? tt.createPolicy(policy, { createScript: (c: string) => c }).createScript(code)
+                : code;
+            document.documentElement.append(s);
+            s.remove();
+        }, { code: script, policy: randomName() });
+
+        const answer    = await call({ page, ...names }, { op: 'attest' }, ATTEST_TIMEOUT_MS);
+        const now       = Date.now();
+        const m: Minter = {
+            id:          randomBytes(9).toString('base64url'),
+            page,
+            ...names,
+            visitorData: String(answer.visitorData),
+            itLength:    Number(answer.itLength),
+            createdAt:   now,
+            expiresAt:   now + Number(answer.ttlSecs) * 1000,
+            mints:       0,
+        };
+
+        minters.set(m.id, m);
+        page.on('close', () => {
+            if (minters.get(m.id) === m) {
+                minters.delete(m.id);
+                emptySince = Date.now();
+            }
+        });
+
+        const secs    = Math.round((now - started) / 1000);
+        const cookies = fresh ? ', fresh cookies' : '';
+        const again   = retry ? ', second attempt' : '';
+
+        log(`YouTube minter ${m.id} open (integrity token length ${m.itLength}, ${secs} s${cookies}${again})`);
+        remember({ at: now, ok: true, itLength: m.itLength, secs, fresh, test, retry });
+
+        return m;
+    } catch (error: unknown) {
+        await page.close().catch(() => {});
+
+        const secs    = Math.round((Date.now() - started) / 1000);
+        const message = error instanceof Error ? error.message : String(error);
+
+        remember({ at: Date.now(), ok: false, secs, fresh, test, retry, error: message });
+
+        if (error instanceof HttpError) {
+            throw error;
+        }
+
+        throw new HttpError(502, `could not open a minter: ${message}`);
+    }
+}
+
+/**
  * Open a minter: a youtube.com tab, attested. Opening is one at a time, and the oldest minter is closed when
- * YOUTUBE_MAX_MINTERS are open.
+ * YOUTUBE_MAX_MINTERS are open. A minter whose integrity token has a length YouTube rejects (BAD_IT_LENGTHS) is
+ * replaced by one more attestation, except in a test, which shows what YouTube gave.
  *
  * @param {boolean} fresh        Clear the browser's cookies first (a new visitor identity)
  * @param {boolean} [test=false] A test from the admin page: no minter is closed to make room for it
@@ -444,89 +556,17 @@ function open(fresh: boolean, test = false): Promise<Minter> {
             await close(oldest, 'too many open');
         }
 
-        const started = Date.now();
-        const page    = await ctx.newPage();
-        const home    = 'https://www.youtube.com/';
-        const loading = { waitUntil: 'domcontentloaded', timeout: config.defaultTimeout } as const;
+        const first = await attest(ctx, fresh, test, false);
 
-        try {
-            await page.goto(home, loading);
-            await handleConsent(page);
-
-            if (!page.url().startsWith(home)) {
-                await page.goto(home, loading);
-            }
-
-            // Let the page settle, as a person's would before anything plays
-            await page.waitForTimeout(2000);
-
-            const names  = { request: randomName(), reply: randomName() };
-            const script = PAGE_SCRIPT
-                .replace('%REQUEST%', names.request)
-                .replace('%REPLY%', names.reply)
-                .replace('%POLICY%', randomName());
-
-            // Inserted from the isolated world, but runs in the main world: with the page's own
-            // nonce, so YouTube's Content Security Policy lets it run, and through a Trusted Types
-            // policy (YouTube requires them for scripts). Removed once it has run.
-            await page.evaluate(({ code, policy }) => {
-                const s     = document.createElement('script');
-                const nonce = (document.querySelector('script[nonce]') as HTMLScriptElement | null)?.nonce;
-                const tt    = (window as unknown as { trustedTypes?: TrustedTypes }).trustedTypes;
-
-                if (nonce) {
-                    s.nonce = nonce;
-                }
-
-                s.textContent = tt
-                    ? tt.createPolicy(policy, { createScript: (c: string) => c }).createScript(code)
-                    : code;
-                document.documentElement.append(s);
-                s.remove();
-            }, { code: script, policy: randomName() });
-
-            const answer    = await call({ page, ...names }, { op: 'attest' }, ATTEST_TIMEOUT_MS);
-            const now       = Date.now();
-            const m: Minter = {
-                id:          randomBytes(9).toString('base64url'),
-                page,
-                ...names,
-                visitorData: String(answer.visitorData),
-                itLength:    Number(answer.itLength),
-                createdAt:   now,
-                expiresAt:   now + Number(answer.ttlSecs) * 1000,
-                mints:       0,
-            };
-
-            minters.set(m.id, m);
-            page.on('close', () => {
-                if (minters.get(m.id) === m) {
-                    minters.delete(m.id);
-                    emptySince = Date.now();
-                }
-            });
-
-            const secs    = Math.round((now - started) / 1000);
-            const cookies = fresh ? ', fresh cookies' : '';
-
-            log(`YouTube minter ${m.id} open (integrity token length ${m.itLength}, ${secs} s${cookies})`);
-            remember({ at: now, ok: true, itLength: m.itLength, secs, fresh, test });
-
-            return m;
-        } catch (error: unknown) {
-            await page.close().catch(() => {});
-
-            const secs    = Math.round((Date.now() - started) / 1000);
-            const message = error instanceof Error ? error.message : String(error);
-
-            remember({ at: Date.now(), ok: false, secs, fresh, test, error: message });
-
-            if (error instanceof HttpError) {
-                throw error;
-            }
-
-            throw new HttpError(502, `could not open a minter: ${message}`);
+        if (test || !BAD_IT_LENGTHS.has(first.itLength)) {
+            return first;
         }
+
+        // Most likely a bad draw (about half are): one more, with the same cookies. If that one is bad too, the
+        // client gets it and decides what to do.
+        await close(first, `integrity token length ${first.itLength}, which YouTube rejects: attesting once more`);
+
+        return attest(ctx, false, test, true);
     }).finally(() => {
         openingNow--;
         emptySince = Date.now();

@@ -719,7 +719,8 @@ const SCRIPT = String.raw`
                     + (a.ok ? '<span class="good">attested</span>' : '<span class="bad" title="' + esc(a.error) + '">'
                         + 'failed</span> <span class="small muted">' + esc(a.error) + '</span>')
                     + '</td><td>' + (a.ok ? itBadge(a.itLength) : '—') + '</td><td class="num">' + a.secs + ' s</td>'
-                    + '<td class="small muted">' + [a.test ? 'test' : '', a.fresh ? 'fresh cookies' : '']
+                    + '<td class="small muted">' + [a.test ? 'test' : '', a.retry ? 'second attempt' : '',
+                        a.fresh ? 'fresh cookies' : '']
                         .filter(Boolean).join(', ') + '</td></tr>').join('') + '</table>'
             : '<p class="muted">No attestations since the service started.</p>';
 
@@ -852,8 +853,10 @@ function adminPage(nonce: string): string {
                 <h2>Last attestations</h2>
                 <div id="attestations"></div>
                 <p class="small muted">The integrity token's length has told good attestations from bad: in December
-                2026 YouTube accepted those of 84 or 88 characters and rejected every one of 92. A test is a request to
-                YouTube like any other attestation: keep them few.</p>
+                2026 YouTube accepted those of 84 or 88 characters and rejected every one of 92. A minter whose token
+                has a length it rejects (<code>YOUTUBE_BAD_IT_LENGTHS</code>) is replaced by one more attestation; a
+                test isn't, so it shows what YouTube gave. A test is a request to YouTube like any other attestation:
+                keep them few.</p>
             </div>
         </div>
         <div id="shot"></div>

@@ -227,6 +227,7 @@ For uTube and similar YouTube clients: BotGuard, YouTube's attestation, run in a
 | `DELETE /youtube/minters/<id>`                                 | `204`                                                                                      |
 | `GET /youtube/minters`                                         | `{"minters": [{"id", "integrityTokenLength", "ageSecs", "expiresInSecs", "mints"}]}`       |
 
+- Some attestations, even in real Chrome, give an integrity token YouTube rejects: about half, apparently at random, with a length of 92 characters (good ones have had 84 or 88). A minter like that is closed and replaced by one more attestation before `POST /youtube/minters` answers; if the second is bad too, it is returned as it is, for the client to judge. The lengths are `YOUTUBE_BAD_IT_LENGTHS`.
 - A minter is one tab, attested once, good for its `ttlSecs` (about 12 hours), then closed. Its tokens only work with its `visitorData`, which the client must use for its YouTube session. `fresh: true` clears the YouTube browser's cookies first, for a new visitor identity (uTube asks for that after a rejection).
 - The tabs live in their own browser and profile (`<PROFILE_DIR>-youtube`), outside `MAX_PAGES` and the periodic restarts; it closes after 15 minutes without minters. A `404` from `mint` means the minter is gone (expired, closed, or the browser restarted): open a new one.
 - BotGuard runs in the page's main world, as YouTube's own does: injected with the page's script nonce through a randomly named Trusted Types policy, state kept in a closure, reached through randomly named DOM events. Nothing else runs in the main world.
@@ -272,6 +273,7 @@ It is on when `API_TOKEN` is set: you sign in with the token, and the browser ke
 | `SESSION_IDLE`    | `300`                           | Seconds without an action before a session closes (`0` = never)          |
 | `SESSION_MAX`     | `1800`                          | Seconds a session may stay open in all (`0` = no limit)                  |
 | `YOUTUBE_MAX_MINTERS` | `2`                         | YouTube minter tabs open at once; opening another closes the oldest      |
+| `YOUTUBE_BAD_IT_LENGTHS` | `92`                     | Integrity token lengths YouTube rejects (comma-separated): a minter with one is replaced by one more attestation |
 | `SCREEN`          | `1920x1080x24`                  | Xvfb screen and Chrome window size                                       |
 | `LANG` / `TZ`     | `en_GB.UTF-8` / `Europe/London` | Browser language (Accept-Language) and timezone                          |
 
